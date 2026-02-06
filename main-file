@@ -1,0 +1,189 @@
+clear
+clc
+
+%% CAMERA SELECTION
+camList = webcamlist;
+disp('Available cameras:');
+for i = 1:length(camList)
+    fprintf('%d: %s\n', i, camList{i});
+end
+camIdx = input('Select camera number: ');
+cam = webcam(camIdx);
+
+%% CALIBRATION
+hCalibFig = figure('Name','Calibration','NumberTitle','off');
+frame = snapshot(cam);
+imshow(frame); hold on;
+title('Pick FIRST calibration point');
+[x1, y1] = ginput(1);
+plot(x1, y1,'rs','MarkerSize',8,'LineWidth',2);
+
+title('Pick SECOND calibration point');
+[x2, y2] = ginput(1);
+plot(x2, y2,'rs','MarkerSize',8,'LineWidth',2);
+
+origDist_mm = input('Enter real distance between calibration points (mm): ');
+pixelDist = norm([x2-x1, y2-y1]);
+scale = origDist_mm / pixelDist;  % mm/pixel
+disp(['Scale factor: ', num2str(scale),' mm/pixel']);
+close(hCalibFig);
+
+%% WARM-UP
+hWarmFig = figure('Name','Camera warming up','NumberTitle','off');
+stopWarm = false;
+uibutton(hWarmFig,'push','Text','Warm-up done',...
+    'Position',[20 20 120 30],...
+    'ButtonPushedFcn', @(~,~) assignin('base','stopWarm',true));
+
+while ishandle(hWarmFig) && ~stopWarm
+    frame = snapshot(cam);
+    imshow(frame);
+    title('Camera warming up...');
+    drawnow;
+    if evalin('base','exist(''stopWarm'',''var'') && stopWarm')
+        break;
+    end
+end
+close(hWarmFig);
+
+%% PICK TWO POINTS FOR STRAIN
+frame = snapshot(cam);
+hPickFig = figure('Name','Pick Points','NumberTitle','off');
+imshow(frame); hold on;
+title('Click START and END points for strain');
+
+[xStart, yStart] = ginput(1);
+plot(xStart, yStart,'rs','MarkerSize',8,'LineWidth',2);
+
+[xEnd, yEnd] = ginput(1);
+plot(xEnd, yEnd,'rs','MarkerSize',8,'LineWidth',2);
+close(hPickFig);
+
+points = [xStart yStart; xEnd yEnd];
+origLength = norm(points(2,:)-points(1,:)); % original distance in pixels
+
+%% INITIALIZE TRACKERS
+trackers = cell(2,1);
+for i = 1:2
+    trackers{i} = vision.PointTracker('MaxBidirectionalError',2,'NumPyramidLevels',3);
+    initialize(trackers{i}, points(i,:), frame);
+end
+
+%% CREATE FIGURE
+hFig = figure('Name','Strain Measurement','NumberTitle','off','Position',[100 100 1200 600]);
+
+% Video axes
+hAxVideo = axes(hFig,'Position',[0.05 0.05 0.55 0.9]); 
+imshow(frame,'Parent',hAxVideo); hold(hAxVideo,'on');
+
+% Strain plot axes
+hAxPlot = axes(hFig,'Position',[0.65 0.25 0.3 0.7]); hold(hAxPlot,'on');
+grid(hAxPlot,'on'); xlabel(hAxPlot,'Time (frames)'); ylabel(hAxPlot,'Engineering Strain'); title(hAxPlot,'Engineering Strain vs Time');
+strainData = [];
+
+% Info panel below plot (clear and far enough)
+hTextInfo = uicontrol(hFig,'Style','text','Position',[770 20 400 100],...
+    'FontSize',12,'HorizontalAlignment','left','BackgroundColor','white');
+
+% Stop and Resume buttons
+uibutton(hFig,'push','Text','Stop Tracking','Position',[50 20 120 30],...
+    'ButtonPushedFcn', @(~,~) assignin('base','stopFlag',true));
+uibutton(hFig,'push','Text','Resume','Position',[200 20 120 30],...
+    'ButtonPushedFcn', @(~,~) assignin('base','resumeFlag',true));
+
+stopFlag = false;
+resumeFlag = false;
+frameCount = 0;
+maxFrames = 10000;
+strainData = zeros(maxFrames,1);
+timeData = zeros(maxFrames,1);
+
+pointsLost = false;
+
+%% TRACKING LOOP
+while ishandle(hFig) && ~stopFlag
+    frameCount = frameCount + 1;
+    frame = snapshot(cam);
+    frameGray = rgb2gray(frame);
+
+    % Show video
+    imshow(frame,'Parent',hAxVideo); hold(hAxVideo,'on');
+    for i = 1:2
+        plot(hAxVideo,points(i,1),points(i,2),'gs','MarkerSize',8,'LineWidth',2);
+    end
+    hold(hAxVideo,'off');
+
+    % Track points
+    trackedPoints = zeros(2,2);
+    pointsLost = false;
+    for i = 1:2
+        [pt, isValid] = trackers{i}(frame);
+        if isValid
+            trackedPoints(i,:) = pt;
+        else
+            pointsLost = true;
+        end
+    end
+
+    if ~pointsLost
+        % Compute deformation and strain
+        currLength = norm(trackedPoints(2,:) - trackedPoints(1,:)) * scale; % in mm
+        strain = (currLength - origLength*scale)/ (origLength*scale); % engineering strain
+
+        strainData(frameCount) = strain;
+        timeData(frameCount) = frameCount;
+
+        % Update strain plot
+        cla(hAxPlot);
+        plot(hAxPlot,timeData(1:frameCount),strainData(1:frameCount),'LineWidth',2);
+        ylabel(hAxPlot,'Engineering Strain'); xlabel(hAxPlot,'Frame');
+
+        % Update info panel
+        hTextInfo.String = sprintf('Original Length: %.1f mm\nCurrent Deformation: %.1f mm\nEngineering Strain: %.5f (unitless)', ...
+            origLength*scale, currLength, strain);
+    else
+        % Points lost, wait for resume
+        pauseFlag = true;
+        msg = msgbox('Points lost! Bring specimen back and click Resume.','Pause','warn','modal');
+        waitfor(msg);
+
+        while pauseFlag && ishandle(hFig)
+            drawnow;
+            if evalin('base','exist(''resumeFlag'',''var'') && resumeFlag')
+                % Re-pick points
+                tempFig = figure('Name','Re-pick Points','NumberTitle','off');
+                imshow(frame); hold on;
+                title('Click START and END points for strain');
+                [x1_new, y1_new] = ginput(1);
+                plot(x1_new, y1_new,'rs','MarkerSize',8,'LineWidth',2);
+                [x2_new, y2_new] = ginput(1);
+                plot(x2_new, y2_new,'rs','MarkerSize',8,'LineWidth',2);
+                close(tempFig);
+
+                points = [x1_new y1_new; x2_new y2_new];
+                for i = 1:2
+                    release(trackers{i});
+                    initialize(trackers{i}, points(i,:), frame);
+                end
+
+                pauseFlag = false;
+                evalin('base','resumeFlag = false');
+                break;
+            end
+            pause(0.1);
+        end
+    end
+end
+
+%% AFTER STOPPING - SAVE DATA TO EXCEL
+clear cam
+disp('Strain measurement stopped.');
+
+[file,path] = uiputfile('strain_data.xlsx','Save Strain Data As');
+if ischar(file)
+    strainDataTrim = strainData(1:frameCount);
+    timeDataTrim = timeData(1:frameCount);
+    T = table(timeDataTrim,strainDataTrim,'VariableNames',{'Frame','EngineeringStrain'});
+    writetable(T,fullfile(path,file));
+    disp(['Data saved to ', fullfile(path,file)]);
+end
